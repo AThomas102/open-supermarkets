@@ -1050,7 +1050,7 @@ program
       const { updateStaples, loadStaples, printStaples, addStaplesToBasket } =
         await import('./providers/tesco/staples');
 
-      const provider = (await getProvider(cmd.optsWithGlobals(), { capability: 'search', extra: 'staples' })) as TescoProvider;
+      const provider = (await getProvider(cmd.optsWithGlobals(), { capability: 'search', extra: 'staples' })) as unknown as TescoProvider;
       const api = provider.getAPI();
 
       let staples = loadStaples();

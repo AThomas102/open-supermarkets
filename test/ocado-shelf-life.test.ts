@@ -28,7 +28,7 @@ const YEO_VALLEY = {
   productId: 'c05873ac-d00c-45db-9703-36d96fe2823e',
   name: 'Yeo Valley Organic Fresh Semi Skimmed Milk',
   brand: 'Yeo Valley',
-  price: { current: { amount: 3.15 }, unit: { current: { amount: 1.58 } } },
+  price: { current: { amount: 3.15 }, unit: { label: 'fop.price.per.litre', current: { amount: 1.58 } } },
   size: { value: '2L' },
   available: true,
   image: '/productImages/example.jpg',
@@ -109,7 +109,7 @@ async function main() {
     assert.strictEqual(p.name, 'Yeo Valley Organic Fresh Semi Skimmed Milk');
     assert.strictEqual(p.description, 'Brand: Yeo Valley');
     assert.strictEqual(p.retail_price.price, 3.15);
-    assert.deepStrictEqual(p.unit_price, { measure: '2L', price: 1.58 });
+    assert.deepStrictEqual(p.unit_price, { measure: 'litre', price: 1.58, item_price: 3.15 });
     assert.strictEqual(p.size, '2L');
     assert.strictEqual(p.in_stock, true);
     assert.strictEqual(p.rating, 3.8);

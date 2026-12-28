@@ -37,6 +37,8 @@ export interface Product {
    */
   in_stock: boolean | null;
   image_url?: string;
+  /** Public product page. */
+  url?: string;
   provider: string; // sainsburys, ocado, tesco, etc.
   /**
    * ISO 4217, e.g. "GBP", "EUR", "USD". Optional for backwards compatibility;

@@ -49,7 +49,7 @@ async function main() {
     assert.equal(p.product_uid, '254656543');
     assert.equal(p.name, 'Tesco British Semi Skimmed Milk 2.272L, 4 Pints');
     assert.equal(p.retail_price.price, 1.75);
-    assert.deepEqual(p.unit_price, { price: 0.77, measure: 'litre' });
+    assert.deepEqual(p.unit_price, { price: 0.77, measure: 'litre', item_price: 1.75 });
     assert.equal(p.description, 'Pasteurised homogenised semi skimmed milk.');
     assert.equal(p.in_stock, true);
     assert.equal(p.gtin, '05000436589457');
@@ -73,7 +73,7 @@ async function main() {
   await check('the per-unit price is never used as the item price', () => {
     const p = normaliseProduct({ id: '1', title: 'x', price: { unitPrice: 0.5, unitOfMeasure: 'kg' } });
     assert.equal(p.retail_price.price, null);
-    assert.deepEqual(p.unit_price, { price: 0.5, measure: 'kg' });
+    assert.deepEqual(p.unit_price, { price: 0.5, measure: 'kg', item_price: null });
   });
 
   console.log('\napi');

@@ -145,6 +145,7 @@ export function extractPdpProduct(html: string): {
   packSizeDescription?: string
   priceAmount?: string
   imageUrl?: string
+  categoryPath?: string[]
 } | null {
   const body = String(html || '')
   const m =
@@ -742,7 +743,7 @@ export class OcadoProvider implements GroceryProvider {
       product_uid: pdp.productId,
       name: pdp.name || pdp.productId,
       size: pdp.packSizeDescription || undefined,
-      retail_price: price != null ? { price } : undefined,
+      retail_price: { price: price ?? null },
       url: pageUrl,
       image_url: pdp.imageUrl,
       category_path: pdp.categoryPath,
