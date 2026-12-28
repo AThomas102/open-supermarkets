@@ -47,6 +47,8 @@ export interface Product {
   currency?: string;
   rating?: number;       // 0-5 overall rating, when the provider exposes it
   review_count?: number; // number of ratings behind `rating`
+  /** Current offers that change the price, in the retailer's words. Absent = none known. */
+  deals?: string[];
   size?: string;         // pack size, e.g. "750g", "6 pack"
   /**
    * GTIN-14, when the provider exposes a real barcode.

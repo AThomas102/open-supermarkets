@@ -322,6 +322,25 @@ export function ocadoUnitPrice(e: any): Product['unit_price'] {
   return undefined;
 }
 
+/**
+ * Offers that change what the shopper pays.
+ *
+ * Ocado also lists price-range badges ("Everyday Savers") as offers. Those have
+ * no reduced price, required quantity or amount in their text, so they are dropped.
+ *
+ * @param e Raw Ocado product entity.
+ * @returns Offer descriptions, or undefined when there are none.
+ */
+export function ocadoDeals(e: any): string[] | undefined {
+  const promos = [...(Array.isArray(e?.promotions) ? e.promotions : []), ...(Array.isArray(e?.offers) ? e.offers : [])];
+  const deals = promos
+    .filter((p: any) => p?.limitReached !== true)
+    .filter((p: any) => Number(p?.requiredProductQuantity) > 1 || /£\s?\d|\d\s?(p\b|%)|half price|\bfree\b|\d for \d/i.test(String(p?.description ?? '')))
+    .map((p: any) => String(p.description ?? '').trim())
+    .filter(Boolean);
+  return deals.length > 0 ? [...new Set(deals)] : undefined;
+}
+
 export function normaliseEntity(e: any, provider: string = 'ocado'): Product {
   // productsInfo keeps the deal in promoPrice; price.amount is the pre-deal shelf price.
   const price = num(e?.promoPrice?.amount ?? e?.price?.current?.amount ?? e?.price?.amount);
@@ -335,6 +354,7 @@ export function normaliseEntity(e: any, provider: string = 'ocado'): Product {
     retail_price: { price: price !== undefined && price >= 0 ? price : null },
     unit_price: ocadoUnitPrice(e),
     in_stock: toStock(e.available),
+    deals: ocadoDeals(e),
     // Search entities use a string path or carry { src }; productsInfo often returns { url }.
     image_url: (() => {
       const raw = e?.image;
