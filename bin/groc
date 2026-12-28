@@ -3,7 +3,7 @@
 # retrying once when it blocks a call. Booking, checkout and clear are refused.
 #
 #   groc find milk "miso paste"   Past purchases per item with live price,
-#                                 stock and deals (searches the shop if never bought),
+#                                 unit price, stock and deals (searches the shop if never bought),
 #                                 then the basket
 #   groc new "miso paste"         Search the shop even if bought before
 #   groc put <id>[:qty] ...       Add products, then show the basket
@@ -54,10 +54,13 @@ basket() {
   jq -r '"basket:", (.items[]|"  \(.quantity)x \(.name) £\(.total_price) \(.item_id)"), "  total £\(.total_cost)"' <<<"$out"
 }
 
+# jq: a product's price, with its price per litre, kg or item when Ocado gives one.
+price='def price: "£\(.retail_price.price // "?")\(if .unit_price.price then " (£\(.unit_price.price*100|round/100)/\(.unit_price.measure // "unit"))" else "" end)";'
+
 search() {
   echo "$1 (shop search):"
   call search "$1" --json || { cat "$tmp/err" >&2; return 1; }
-  jq -r '.products[:8][]|"  £\(.retail_price.price // "?") \(.size // "") \(if .in_stock then "" else "OUT OF STOCK " end)\(.name) \(.product_uid)\(if .deals then "  DEAL: \(.deals|join(", "))" else "" end)"' <<<"$out"
+  jq -r "$price"'.products[:8][]|"  \(price) \(.size // "") \(if .in_stock then "" else "OUT OF STOCK " end)\(.name) \(.product_uid)\(if .deals then "  DEAL: \(.deals|join(", "))" else "" end)"' <<<"$out"
 }
 
 find_items() {
@@ -84,8 +87,8 @@ find_items() {
     else echo "live prices unavailable"; fi
   fi
   wait
-  jq -r --slurpfile live "$tmp/live" '(($live[0]|if type=="object" then .products else . end)|map({(.product_uid):.})|add // {}) as $l
-    | .[]|select(.p|length>0)|"\(.t):",(.p|to_entries[]|.key as $i|.value|$l[.u] as $x|select($i<5 or ($x.deals and $x.in_stock))|"  \(.c)x last \(.l) \(if $x then "£\($x.retail_price.price // "?") \($x.size // "") \(if $x.in_stock then "" else "OUT OF STOCK " end)" elif ($l|length)>0 then "UNAVAILABLE " else "" end)\(.n) \(.u)\(if $x.deals then "  DEAL: \($x.deals|join(", "))" else "" end)")' "$tmp/past"
+  jq -r --slurpfile live "$tmp/live" "$price"'(($live[0]|if type=="object" then .products else . end)|map({(.product_uid):.})|add // {}) as $l
+    | .[]|select(.p|length>0)|"\(.t):",(.p|to_entries[]|.key as $i|.value|$l[.u] as $x|select($i<5 or ($x.deals and $x.in_stock))|"  \(.c)x last \(.l) \(if $x then "\($x|price) \($x.size // "") \(if $x.in_stock then "" else "OUT OF STOCK " end)" elif ($l|length)>0 then "UNAVAILABLE " else "" end)\(.n) \(.u)\(if $x.deals then "  DEAL: \($x.deals|join(", "))" else "" end)")' "$tmp/past"
   for i in "${!unknown[@]}"; do cat "$tmp/s$i.txt"; done
   cat "$tmp/basket.txt"
 }
