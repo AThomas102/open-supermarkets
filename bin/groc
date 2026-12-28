@@ -21,7 +21,7 @@ session="$HOME/.ocado/session.json"
 history="${GROC_HISTORY:-$HOME/.ocado/orders.json}"
 # Must match the User-Agent patched groc sends, as the token is tied to it.
 ua='Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36'
-tmp=$(mktemp -d); trap 'rm -rf "$tmp" "$session.new"' EXIT
+tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
 
 die() { echo "groc: $*" >&2; exit 1; }
 
@@ -33,19 +33,19 @@ blocked() { grep -qiE 'waf|no product data' "$tmp/err"; }
 # Store a fresh bot-check token in the session file. Succeeds without one when
 # Ocado is not challenging (exit 3), as the block was then a passing one.
 solve() {
-  local token code
+  local token code new
   token=$(timeout 45 "$root/dist/aws-waf-solve" --url 'https://www.ocado.com/search?q=milk' --ua "$ua" 2>"$tmp/solve")
   code=$?
   [ "$code" -eq 3 ] && return 0
   [ "$code" -eq 0 ] && [ -n "$token" ] || { cat "$tmp/solve" >&2; return 1; }
-  (umask 077; TOKEN="$token" jq '.cookies |= (map(select(.name != "aws-waf-token")) + [{name:"aws-waf-token",value:env.TOKEN,domain:".ocado.com",path:"/",secure:true}])' "$session" >"$session.new") && mv "$session.new" "$session"
+  new="$session.new.$BASHPID"
+  (umask 077; TOKEN="$token" jq '.cookies |= (map(select(.name != "aws-waf-token")) + [{name:"aws-waf-token",value:env.TOKEN,domain:".ocado.com",path:"/",secure:true}])' "$session" >"$new") && mv "$new" "$session" || { rm -f "$new"; return 1; }
 }
 
 # Run the CLI, solving the bot check and retrying once if blocked.
 call() {
   run "$@" && return
   blocked || return 1
-  sleep 2
   solve && run "$@"
 }
 
@@ -61,7 +61,7 @@ search() {
 }
 
 find_items() {
-  local term ids
+  local ids unknown i
   [ -s "$history" ] || die "no order history at $history"
   jq -r '"history to \([.orders[].delivery_slot.date]|max)"' "$history"
   # Past products per term, of which the top 5 and any on offer are shown: every word must start a word in the
@@ -73,14 +73,21 @@ find_items() {
     "$@" <"$history" >"$tmp/past" || die "could not read order history"
   echo '[]' >"$tmp/live"
   mapfile -t ids < <(jq -r '[.[].p[].u]|unique[]' "$tmp/past")
+  # Ask Ocado for everything at once. Each job has its own $tmp.
+  mapfile -t unknown < <(jq -r '.[]|select(.p|length==0)|.t' "$tmp/past")
+  mkdir "$tmp/basket"; (tmp="$tmp/basket"; basket) >"$tmp/basket.txt" 2>&1 &
+  for i in "${!unknown[@]}"; do
+    mkdir "$tmp/s$i"; (tmp="$tmp/s$i"; search "${unknown[$i]}") >"$tmp/s$i.txt" 2>&1 &
+  done
   if [ "${#ids[@]}" -gt 0 ]; then
     if call products "${ids[@]}" --json; then printf '%s' "$out" >"$tmp/live"
     else echo "live prices unavailable"; fi
   fi
+  wait
   jq -r --slurpfile live "$tmp/live" '(($live[0]|if type=="object" then .products else . end)|map({(.product_uid):.})|add // {}) as $l
     | .[]|select(.p|length>0)|"\(.t):",(.p|to_entries[]|.key as $i|.value|$l[.u] as $x|select($i<5 or ($x.deals and $x.in_stock))|"  \(.c)x last \(.l) \(if $x then "£\($x.retail_price.price // "?") \($x.size // "") \(if $x.in_stock then "" else "OUT OF STOCK " end)" elif ($l|length)>0 then "UNAVAILABLE " else "" end)\(.n) \(.u)\(if $x.deals then "  DEAL: \($x.deals|join(", "))" else "" end)")' "$tmp/past"
-  while IFS= read -r term; do search "$term" </dev/null; done < <(jq -r '.[]|select(.p|length==0)|.t' "$tmp/past")
-  basket
+  for i in "${!unknown[@]}"; do cat "$tmp/s$i.txt"; done
+  cat "$tmp/basket.txt"
 }
 
 put() {
@@ -96,7 +103,6 @@ put() {
     echo "add reported a problem, check the basket below" >&2
   fi
   basket || exit 1
-  call basket --json || exit 1
   jq -r --argjson b "$before" --argjson want "$items" '([.items[]|{(.item_id):.quantity}]|add // {}) as $a
     | [$want[]|select((($a[.id]//0)-($b[.id]//0))<.qty)|"NOT ADDED \(.id)"]|if length>0 then .[] else "all added" end' <<<"$out" | tee "$tmp/result"
   grep -q '^all added' "$tmp/result"
