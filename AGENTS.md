@@ -178,3 +178,10 @@ Additional providers can still be used through the common CLI/library even when 
 - [CONTRIBUTING.md](CONTRIBUTING.md)
 
 The registry is the source of truth for provider coverage and capabilities.
+
+## This fork
+
+- Work on the `patched` branch. `main` mirrors upstream.
+- Commit every finished change and push it to `origin` straight away.
+- This repository is public. Never commit cookies, session files, order history or personal details.
+- `bin/groc` runs the patched CLI for Ocado and solves the bot check. Its header has the build steps.

@@ -1,0 +1,36 @@
+#!/usr/bin/env bash
+# Run this repo's patched groc against Ocado, solving Ocado's bot check and
+# retrying once when it blocks a call. Booking, checkout and clear are refused.
+#
+# Rebuild after a fresh clone or a source change (needs Node and Go):
+#   npm ci && npm run build
+#   (cd tools/aws-waf-solve && CGO_ENABLED=0 go build -trimpath -o ../../dist/aws-waf-solve .)
+set -uo pipefail
+root="$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd)"
+session="$HOME/.ocado/session.json"
+# Must match the User-Agent patched groc sends, as the token is tied to it.
+ua='Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36'
+
+for arg in "$@"; do
+  case "$arg" in book|checkout|clear) echo "groc: '$arg' is disabled here" >&2; exit 2;; esac
+done
+
+err=$(mktemp); trap 'rm -f "$err" "$session.new"' EXIT
+run() { out=$(node "$root/dist/cli.js" --provider ocado "$@" 2>"$err"); code=$?; }
+
+# Store a fresh bot-check token in the session file. Fails if none was needed.
+solve() {
+  local token
+  token=$("$root/dist/aws-waf-solve" --url 'https://www.ocado.com/search?q=milk' --ua "$ua") || return 1
+  [ -n "$token" ] || return 1
+  (umask 077; TOKEN="$token" jq '.cookies |= (map(select(.name != "aws-waf-token")) + [{name:"aws-waf-token",value:env.TOKEN,domain:".ocado.com",path:"/",secure:true}])' "$session" >"$session.new") && mv "$session.new" "$session"
+}
+
+run "$@"
+if [ "$code" -ne 0 ] && grep -qiE 'waf|no product data' "$err"; then
+  sleep 2
+  solve && run "$@"
+fi
+[ -n "$out" ] && printf '%s\n' "$out"
+cat "$err" >&2
+exit "$code"

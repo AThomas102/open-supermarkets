@@ -1,4 +1,4 @@
-import { chromium } from 'playwright';
+import type { Browser } from 'playwright';
 import * as fs from 'fs';
 import * as path from 'path';
 import * as os from 'os';
@@ -22,11 +22,23 @@ export interface LoginOptions {
   headless?: boolean;
 }
 
+/**
+ * Load Playwright only for interactive / headless login.
+ *
+ * Session status must not require playwright — packaged meal-planner ships a
+ * slim groc without browser automation deps.
+ */
+async function loadChromium(): Promise<{ launch: (opts: { headless: boolean }) => Promise<Browser> }> {
+  const { chromium } = await import('playwright');
+  return chromium;
+}
+
 export async function login(email: string, password: string, options: LoginOptions = {}): Promise<SessionData> {
   const headless = options.headless ?? false;
   const log = headless ? console.error : console.log;
   log('🔐 Logging in to Sainsbury\'s...');
 
+  const chromium = await loadChromium();
   const browser = await chromium.launch({ headless });
   const context = await browser.newContext({
     userAgent: 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36'

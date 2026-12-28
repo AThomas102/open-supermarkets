@@ -109,6 +109,12 @@ async function main() {
     assert.equal(ni.in_stock, false);
   });
 
+  await check('normaliseProduct maps details.packSize and product URL', () => {
+    const milk = normaliseProduct(FIX.gbMilk);
+    assert.equal(milk.size, '2.272L');
+    assert.equal(milk.url, 'https://www.tesco.com/groceries/en-GB/products/254656543');
+  });
+
   console.log(failures === 0 ? '\nall passed' : `\n${failures} failed`);
   process.exit(failures === 0 ? 0 : 1);
 }

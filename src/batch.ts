@@ -135,6 +135,23 @@ export async function batchAdd(
     throw new Error(`${provider.name} does not support baskets.`);
   }
 
+  // Ocado (and any provider with addToBasketMany) can POST every delta in one
+  // request. Meal-plan-app marker: addToBasketMany-oneshot
+  const many = (provider as GroceryProvider & {
+    addToBasketMany?: (rows: { productId: string; quantity: number }[]) => Promise<void>;
+  }).addToBasketMany;
+  if (typeof many === 'function' && items.length > 0) {
+    try {
+      await many(
+        items.map(({ id, qty = 1 }) => ({ productId: id, quantity: qty })),
+      );
+      return items.map(({ id, qty = 1 }) => ({ id, qty, ok: true }));
+    } catch (err: any) {
+      if (err?.code === 'ORDER_AMEND') throw err;
+      // Fall through to sequential adds so one bad uid does not strand the rest.
+    }
+  }
+
   const results: BatchAddResult[] = [];
   for (const { id, qty = 1 } of items) {
     try {

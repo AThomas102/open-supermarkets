@@ -259,6 +259,75 @@ program
     }
   });
 
+// Product by id (Ocado UUID / provider product_uid)
+program
+  .command('product <idOrUrl>')
+  .description('Get one product by basket UUID or Ocado product page URL')
+  .option('--json', 'Output as JSON')
+  .action(async (idOrUrl, options, cmd) => {
+    try {
+      const provider: any = await getProvider(cmd.optsWithGlobals(), { capability: 'search' });
+      const raw = String(idOrUrl || '').trim();
+      const looksLikeUrl = /^https?:\/\//i.test(raw) || raw.includes('ocado.com/products/');
+      let product: any;
+      if (looksLikeUrl) {
+        if (typeof provider.getProductByUrl !== 'function') {
+          throw new Error(`Provider "${provider.name}" does not support getProductByUrl`);
+        }
+        product = await provider.getProductByUrl(raw);
+      } else {
+        if (typeof provider.getProduct !== 'function') {
+          throw new Error(`Provider "${provider.name}" does not support getProduct`);
+        }
+        product = await provider.getProduct(raw);
+      }
+      if (options.json) {
+        console.log(JSON.stringify(product, null, 2));
+      } else {
+        console.log(`\n${product.name || 'Product'}`);
+        if (product.retail_price?.price != null) {
+          console.log(`Price: ${product.retail_price.price}`);
+        }
+        console.log(`ID: ${product.product_uid || raw}`);
+        if (product.size) console.log(`Size: ${product.size}`);
+        if (product.url) console.log(`URL: ${product.url}`);
+      }
+    } catch (error: any) {
+      console.error('❌ Product lookup failed:', explain(error, {
+        provider: cmd?.optsWithGlobals?.().provider ?? program.opts().provider,
+        action: 'get product',
+      }));
+      process.exit(1);
+    }
+  });
+
+// Batch product lookup (one Ocado productsInfo PUT)
+program
+  .command('products')
+  .description('Get products by id (batched)')
+  .argument('<ids...>', 'Product uids')
+  .option('--json', 'Output as JSON')
+  .action(async (ids, options, cmd) => {
+    try {
+      const provider: any = await getProvider(cmd.optsWithGlobals(), { capability: 'search' });
+      if (typeof provider.getProducts !== 'function') {
+        throw new Error(`Provider "${provider.name}" does not support getProducts`);
+      }
+      const products = await provider.getProducts(ids);
+      if (options.json) {
+        console.log(JSON.stringify(products, null, 2));
+      } else {
+        printProducts(products);
+      }
+    } catch (error: any) {
+      console.error('❌ Product lookup failed:', explain(error, {
+        provider: cmd?.optsWithGlobals?.().provider ?? program.opts().provider,
+        action: 'get products',
+      }));
+      process.exit(1);
+    }
+  });
+
 // Favourites
 program
   .command('favourites')
@@ -509,14 +578,16 @@ program
   .description('Add product(s) to basket')
   .option('-q, --qty <number>', 'Quantity', '1')
   .option('--batch <file>', 'Add many at once. JSON [{id,qty}], or - for stdin')
+  .option('--items <json>', 'Add many at once from a JSON array [{id,qty}] (meal-planner marker: add-items-json)')
   .action(async (productId, options, cmd) => {
     try {
       const provider = await getProvider(cmd.optsWithGlobals(), { capability: 'basket' });
 
-      if (options.batch) {
+      if (options.items || options.batch) {
         const { batchAdd, parseAddInput } = await import('./batch');
-        const raw =
-          options.batch === '-'
+        const raw = options.items
+          ? String(options.items)
+          : options.batch === '-'
             ? require('fs').readFileSync(0, 'utf-8')
             : require('fs').readFileSync(options.batch, 'utf-8');
         const results = await batchAdd(provider, parseAddInput(raw));
@@ -527,7 +598,7 @@ program
       }
 
       if (!productId) {
-        console.error('❌ Give a product id, or use --batch. See --help.');
+        console.error('❌ Give a product id, or use --batch / --items. See --help.');
         process.exit(1);
       }
       await provider.addToBasket(productId, parsePositiveInt(options.qty, 'qty'));
@@ -639,10 +710,23 @@ program
   .description('View order history')
   .option('--json', 'Output as JSON')
   .option('--limit <number>', 'Max orders to show', '10')
+  .option('--summaries-only', 'List endpoint only (no per-order detail GETs)')
+  .option(
+    '--detail-ids <ids>',
+    'Comma-separated order ids to enrich with detail GETs (omit = all)',
+  )
   .action(async (options, cmd) => {
     try {
       const provider = await getProvider(cmd.optsWithGlobals(), { capability: 'orders' });
-      const orders = await provider.getOrders();
+      const detailIds =
+        typeof options.detailIds === 'string'
+          ? options.detailIds.split(',').map((id: string) => id.trim()).filter(Boolean)
+          : null;
+      const orders = await provider.getOrders?.({
+        summariesOnly: Boolean(options.summariesOnly),
+        // null = detail every id (legacy). Empty array = detail none.
+        detailIds: options.summariesOnly ? [] : detailIds,
+      }) ?? [];
       
       if (options.json) {
         console.log(JSON.stringify({ orders }, null, 2));

@@ -12,9 +12,25 @@ export interface Product {
     price: number | null;
   };
   unit_price?: {
+    /**
+     * Pricing basis as the retailer states it: `each`, `kg`, `litre`,
+     * `100g`, `kgdr.wt` (per kg drained weight), … Never a pack size.
+     */
     measure: string;
+    /** Price per `measure_amount` × `measure`, in the product currency. */
     price: number;
+    /** How many `measure` units `price` covers (Sainsbury's `100` for per 100 g). */
+    measure_amount?: number;
+    /**
+     * The item price this unit price was computed from (the regular shelf
+     * price, not a deal). item_price ÷ price × measure_amount is the pack.
+     */
+    item_price?: number | null;
   };
+  /** True when the retailer sells it loose (one item, priced by weight). */
+  loose?: boolean;
+  /** Retailer's average weight of one loose item, in grams. */
+  average_weight_g?: number;
   /**
    * true = the retailer says it can be bought, false = it says it can't,
    * null = it didn't say. Never turn a missing signal into true or false.
@@ -57,6 +73,8 @@ export interface Product {
    * nothing — never assume a default.
    */
   shelf_life_days?: number;
+  /** Shop category breadcrumb, top level first (Ocado `categoryPath`). */
+  category_path?: string[];
 }
 
 export interface BasketItem {
@@ -205,6 +223,10 @@ export interface GroceryProvider {
   // ── search (required) ────────────────────────────────────────────────
   search(query: string, options?: SearchOptions): Promise<Product[]>;
   getProduct?(productId: string): Promise<Product>;
+  /** Batch lookup (Ocado productsInfo accepts many uids in one PUT). */
+  getProducts?(productIds: string[]): Promise<Product[]>;
+  /** Resolve a public /products/… URL (SKU in path) to a basket-UUID Product. */
+  getProductByUrl?(productUrl: string): Promise<Product>;
   getCategories?(): Promise<any>;
 
   // ── auth ─────────────────────────────────────────────────────────────
@@ -231,7 +253,11 @@ export interface GroceryProvider {
   checkout?(dryRun?: boolean): Promise<Order>;
 
   // ── orders ───────────────────────────────────────────────────────────
-  getOrders?(): Promise<Order[]>;
+  /** Optional detail control for providers that list then enrich (Ocado). */
+  getOrders?(options?: {
+    summariesOnly?: boolean;
+    detailIds?: string[] | null;
+  }): Promise<Order[]>;
 }
 
 /**

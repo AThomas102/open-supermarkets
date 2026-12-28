@@ -41,6 +41,10 @@ export const PRODUCT_FIELDS = `
   defaultImageUrl
   price { actual unitPrice unitOfMeasure }
   promotions { description price { afterDiscount } unitSellingInfo }
+  details {
+    packSize { value units }
+    netContents
+  }
 `;
 
 /**
@@ -188,7 +192,12 @@ export class TescoAPI {
         }
       }
     `, { query, page, count, sortBy: 'relevance' });
-    return (data?.search?.results ?? []).map((r: any) => r?.node).filter(Boolean).slice(0, count); // count is a hint to xapi
+    // Marketplace (third-party seller) results are another GraphQL type, so the
+    // ProductType fragment leaves them empty; drop them instead of "Unknown product".
+    return (data?.search?.results ?? [])
+      .map((r: any) => r?.node)
+      .filter((node: any) => node && (node.id || node.title))
+      .slice(0, count); // count is a hint to xapi
   }
 
   /** Store stock for several products in one batched request. */

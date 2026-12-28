@@ -29,6 +29,40 @@ export function tescoStock(p: any): boolean | null {
 }
 
 /**
+ * Format Tesco `details.packSize` (PDP "Pack size: 250G") into a size string.
+ *
+ * Args:
+ *   details: Product details blob from xapi, when present.
+ *
+ * Returns:
+ *   Compact size text such as `250G` or `2.272L`, else undefined.
+ */
+export function packSizeFromDetails(details: any): string | undefined {
+  const rows = Array.isArray(details?.packSize) ? details.packSize : [];
+  for (const row of rows) {
+    const value = row?.value != null ? String(row.value).trim() : '';
+    const units = row?.units != null ? String(row.units).trim() : '';
+    if (!value) continue;
+    if (!units || /^SNGL$/i.test(units)) return value;
+    return `${value}${units}`;
+  }
+  const net = details?.netContents != null ? String(details.netContents).trim() : '';
+  return net || undefined;
+}
+
+/**
+ * Public Tesco product page for a TPNC.
+ *
+ * Args:
+ *   tpnc: Tesco product number (basket / GraphQL id).
+ */
+export function tescoProductUrl(tpnc: string): string | undefined {
+  const id = String(tpnc || '').trim();
+  if (!id) return undefined;
+  return `https://www.tesco.com/groceries/en-GB/products/${id}`;
+}
+
+/**
  * Map one xapi product onto the shared `Product` shape.
  *
  * Exported as a standalone function — the same shape `tesco-hu` uses — so the
@@ -45,10 +79,15 @@ export function normaliseProduct(p: any, provider: string = 'tesco'): Product {
 
     // Unit price: price.unitPrice + unitOfMeasure on xapi today; older
     // unitPrice { price measure }; else the promo's "£1.20/100g" string.
-    let unitPrice: { price: number; measure: string } | undefined;
+    let unitPrice: Product['unit_price'];
     const liveUnit = toPrice(p?.price?.unitPrice);
     if (liveUnit !== null && p?.price?.unitOfMeasure) {
-      unitPrice = { price: liveUnit, measure: String(p.price.unitOfMeasure) };
+      // price.actual is the regular price this unit price was computed from.
+      unitPrice = {
+        price: liveUnit,
+        measure: String(p.price.unitOfMeasure),
+        item_price: toPrice(p?.price?.actual),
+      };
     } else if (p?.unitPrice?.price && p?.unitPrice?.measure) {
       unitPrice = { price: parseFloat(p.unitPrice.price), measure: p.unitPrice.measure };
     } else if (promoUnit) {
@@ -56,8 +95,9 @@ export function normaliseProduct(p: any, provider: string = 'tesco'): Product {
       if (m) unitPrice = { price: parseFloat(m[1]), measure: m[2].trim() };
     }
 
+    const productUid = String(p?.id || p?.gtin || '');
     return {
-      product_uid: String(p?.id || p?.gtin || ''),
+      product_uid: productUid,
       // The GraphQL query has always selected `gtin`; it was only ever used as
       // a fallback for product_uid, which never fires because `id` is present.
       // product_uid must stay the internal id — basket operations address
@@ -73,6 +113,8 @@ export function normaliseProduct(p: any, provider: string = 'tesco'): Product {
       unit_price: unitPrice,
       in_stock: tescoStock(p),
       image_url: p?.defaultImageUrl || undefined,
+      size: packSizeFromDetails(p?.details),
+      url: tescoProductUrl(productUid),
       provider,
     };
   }

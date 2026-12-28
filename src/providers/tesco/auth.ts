@@ -8,15 +8,24 @@
  * Session stored at ~/.tesco/session.json (same shape as Sainsbury's).
  */
 
-import { chromium } from 'playwright-extra';
-import StealthPlugin from 'puppeteer-extra-plugin-stealth';
-import type { Browser, LaunchOptions, Page } from 'playwright';
+import type { Browser, BrowserType, LaunchOptions, Page } from 'playwright';
 import * as fs from 'fs';
 import * as path from 'path';
 import * as os from 'os';
 import * as readline from 'readline';
 
-chromium.use(StealthPlugin());
+/**
+ * Load Playwright only for interactive login.
+ *
+ * Session status / cookie import must not require playwright-extra — packaged
+ * meal-planner ships a slim groc without browser automation deps.
+ */
+async function loadChromium(): Promise<BrowserType> {
+  const { chromium } = await import('playwright-extra');
+  const { default: StealthPlugin } = await import('puppeteer-extra-plugin-stealth');
+  chromium.use(StealthPlugin());
+  return chromium as unknown as BrowserType;
+}
 
 const CONFIG_DIR = path.join(os.homedir(), '.tesco');
 const SESSION_FILE = path.join(CONFIG_DIR, 'session.json');
@@ -99,6 +108,7 @@ export function inferSessionExpiry(cookies: any[], fallbackMs: number = DEFAULT_
 }
 
 async function launchTescoBrowser(): Promise<Browser> {
+  const chromium = await loadChromium();
   const launchOptions: LaunchOptions = {
     headless: false,
     args: [

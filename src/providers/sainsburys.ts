@@ -24,15 +24,64 @@ const SESSION_FILE = path.join(os.homedir(), '.sainsburys', 'session.json');
  * mapping can be regression-tested against a captured response without
  * constructing a provider.
  */
+/**
+ * Normalise a Sainsbury's `full_url` (often `://www.sainsburys…`) to https.
+ *
+ * Args:
+ *   raw: Product page path from gol-services.
+ */
+export function sainsburysProductUrl(raw: unknown): string | undefined {
+  const value = String(raw ?? '').trim();
+  if (!value) return undefined;
+  if (/^https?:\/\//i.test(value)) return value;
+  if (value.startsWith('//')) return `https:${value}`;
+  if (value.startsWith('://')) return `https${value}`;
+  if (value.startsWith('/')) return `https://www.sainsburys.co.uk${value}`;
+  return `https://www.sainsburys.co.uk/${value.replace(/^\/+/, '')}`;
+}
+
+/**
+ * Unit price with its basis and the item price it was computed from.
+ *
+ * Prefers `original_unit_price` (pre-Nectar) so `item_price` and `price` are a
+ * matching regular pair.
+ */
+export function sainsburysUnitPrice(p: any): Product['unit_price'] {
+  const raw = p?.original_unit_price ?? p?.unit_price;
+  const price = toPrice(raw?.price);
+  const measure = String(raw?.measure ?? '').trim();
+  if (price === null || !measure) return undefined;
+  const amount = Number(raw?.measure_amount);
+  return {
+    measure,
+    price,
+    measure_amount: Number.isFinite(amount) && amount > 0 ? amount : 1,
+    item_price: toPrice(p?.retail_price?.price),
+  };
+}
+
+/** Sainsbury's `average_weight { amount, measure }` of a loose item, in grams. */
+export function sainsburysAverageWeightG(raw: any): number | undefined {
+  const amount = Number(raw?.amount);
+  if (!Number.isFinite(amount) || amount <= 0) return undefined;
+  const measure = String(raw?.measure ?? '').trim().toLowerCase();
+  if (measure === 'kg') return Math.round(amount * 1000);
+  if (measure === 'g') return Math.round(amount);
+  return undefined;
+}
+
 export function normaliseProduct(p: any, provider: string = 'sainsburys'): Product {
   return {
     product_uid: p.product_uid,
     name: p.name,
     description: p.description || p.short_description,
     retail_price: { price: toPrice(p.retail_price?.price) },
-    unit_price: p.unit_price,
+    unit_price: sainsburysUnitPrice(p),
+    loose: p.product_type === 'LOOSE' || undefined,
+    average_weight_g: sainsburysAverageWeightG(p.average_weight),
     in_stock: sainsburysStock(p),
     image_url: p.image || p.assets?.plp_image,
+    url: sainsburysProductUrl(p.full_url),
     provider,
     // `eans` is an array because a product can carry more than one barcode —
     // a multipack and its inner unit — and the first entry is not guaranteed

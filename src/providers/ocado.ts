@@ -45,43 +45,19 @@ const PRODUCTS_URL = '/api/webproductpagews/v6/products';
 const SESSION_DIR = path.join(os.homedir(), '.ocado');
 const SESSION_FILE = path.join(SESSION_DIR, 'session.json');
 
-const USER_AGENT = 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36';
+// Meal-plan host-OS User-Agent: match the machine replaying imported cookies
+// (Windows Chrome cookies under a Mac UA trip Ocado more often).
+const USER_AGENT =
+  process.platform === 'win32'
+    ? 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36'
+    : process.platform === 'linux'
+      ? 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36'
+      : 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
 
 const NOT_IMPLEMENTED_YET =
   'Ocado slot booking and checkout have not been reverse-engineered ' +
   '(capturing them requires performing a real booking). Everything else ' +
   'works: login, search, browse, favourites, basket, slots, orders.';
-
-/** Verbatim GraphQL query Ocado's SPA uses for order history. */
-const COMPLETED_ORDERS_QUERY = `query GetCompletedOrders($first: Int!, $after: String) {
-  completedOrders(first: $first, after: $after) {
-    retentionPeriod
-    pageInfo { endCursor hasNextPage __typename }
-    edges {
-      node {
-        orderId
-        status
-        region { retailerRegionId regionId __typename }
-        prices { total { currency amount __typename } __typename }
-        recurringOrderDefinition { name __typename }
-        slot {
-          __typename
-          ... on InternalOrderSlot {
-            start end type shippingGroupType
-            carrier { carrierId __typename }
-            externalLocker { externalLockerId __typename }
-            deliveryDestination { deliveryMethod name address { timeZone __typename } __typename }
-            __typename
-          }
-          ... on ImportedOrderSlot { start end name timeZone __typename }
-        }
-        __typename
-      }
-      __typename
-    }
-    __typename
-  }
-}`;
 
 interface OcadoSession {
   cookies: any[];
@@ -138,6 +114,117 @@ function scrapeCsrf(html: string): string | null {
   return m ? m[1] : null;
 }
 
+/** Stable message when Ocado HTML/API is a WAF challenge or dead session. */
+export const OCADO_WAF_OR_SESSION_MESSAGE =
+  'Ocado returned a page with no product data — AWS WAF challenge or expired session. ' +
+  'Run `groc --provider ocado login` or `import-session --file <cookies.json>`.';
+
+/**
+ * Return true when `id` is an Ocado productsInfo / basket UUID.
+ *
+ * Numeric retailer SKUs from `/products/…-<sku>` URLs are not accepted by
+ * productsInfo (HTTP 400 for the whole PUT if any id is invalid).
+ */
+export function isOcadoProductsInfoUid(id: string): boolean {
+  return /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(
+    String(id || '').trim(),
+  );
+}
+
+/**
+ * Pull the primary product object from a product-page HTML blob.
+ *
+ * PDPs embed the listing under `window.__QUERY_INITIAL_STATE__` as
+ * `queries[].state.data.product` (productId UUID + retailerProductId SKU).
+ * That is separate from the smaller `productEntities` carousel blob.
+ */
+export function extractPdpProduct(html: string): {
+  productId: string
+  retailerProductId: string
+  name?: string
+  packSizeDescription?: string
+  priceAmount?: string
+  imageUrl?: string
+} | null {
+  const body = String(html || '')
+  const m =
+    /"product":\{"productId":"([0-9a-f-]{36})","retailerProductId":"(\d+)"(?:,|"type")/.exec(
+      body,
+    )
+  if (!m) return null
+  const productId = m[1]!
+  const retailerProductId = m[2]!
+  const at = m.index ?? body.indexOf(`"productId":"${productId}"`)
+  const window = body.slice(at, at + 2500)
+  const name = /"name":"([^"]+)"/.exec(window)?.[1]
+  const packSizeDescription = /"packSizeDescription":"([^"]*)"/.exec(window)?.[1]
+  // A deal lives in promoPrice; price is the pre-deal shelf price.
+  const priceAmount = /"promoPrice":\{"amount":"([^"]+)"/.exec(window)?.[1]
+    ?? /"price":\{"amount":"([^"]+)"/.exec(window)?.[1]
+  // Current PDPs embed `"image":{"src":…}` with JSON-escaped (backslash-u002F) slashes.
+  const imagePath = (
+    /"imageUrl":"([^"]+)"/.exec(window)?.[1]
+    || /"image":\{"src":"([^"]+)"/.exec(window)?.[1]
+    || /"url":"(\/product_images\/[^"]+)"/.exec(window)?.[1]
+  )?.replace(/\\u002F/gi, '/')
+  return {
+    productId,
+    retailerProductId,
+    name,
+    packSizeDescription,
+    priceAmount,
+    imageUrl: imagePath
+      ? (imagePath.startsWith('http') ? imagePath : `${BASE_URL}${imagePath}`)
+      : undefined,
+    categoryPath: pdpCategoryPath(body, at),
+  }
+}
+
+/** The product's `categoryPath` list, read after the product block in a PDP blob. */
+function pdpCategoryPath(body: string, from: number): string[] | undefined {
+  const m = /"categoryPath":(\[[^\]]*\])/.exec((body.slice(from, from + 60000).split('"productId":"')[1] ?? ''));
+  if (!m) return undefined;
+  try {
+    return categoryPathOf(JSON.parse(m[1]));
+  } catch {
+    return undefined;
+  }
+}
+
+/** Turn a full Ocado product URL into a site path for the HTML client. */
+export function ocadoProductUrlPath(productUrl: string): string {
+  const raw = String(productUrl || '').trim()
+  if (!raw) return ''
+  try {
+    const u = new URL(raw)
+    return `${u.pathname}${u.search}`.replace(/\/$/, '') || u.pathname
+  } catch {
+    return raw.startsWith('/') ? raw.replace(/\/$/, '') : ''
+  }
+}
+
+/**
+ * Return true when an Ocado HTML response is a bot challenge / login wall.
+ *
+ * Prefer productEntities: real search/listing/PDP HTML embeds that blob even
+ * for zero hits. Challenge pages never do. Successful Ocado pages also inject
+ * the aws-waf captcha SDK (`edge.captcha-sdk.awswaf.com`,
+ * `aws-waf-captcha-api-key`), so captcha/cloudflare markers alone are not WAF.
+ */
+export function ocadoHtmlLooksLikeWaf(html: string, status?: number): boolean {
+  if (status === 202) return true;
+  const body = String(html || '');
+  // Prefer productEntities over captcha SDK script tags on real pages.
+  if (body.includes('"productEntities"')) {
+    return false;
+  }
+  if (/cf-mitigated|cloudflare|captcha|are you a robot|access denied/i.test(body)) {
+    return true;
+  }
+  // Missing listing blob — treat as challenge / login / empty shell.
+  return true;
+}
+
 /**
  * Ocado states a guaranteed product life on most fresh lines:
  *
@@ -175,26 +262,106 @@ export function shelfLifeDays(raw?: { quantity?: unknown; unit?: unknown } | nul
  * mapping can be regression-tested against a captured entity without
  * constructing a provider or touching the network.
  */
+/** Build an Ocado /products/… URL from the listing name and numeric SKU. */
+export function ocadoProductPageUrl(name: string, retailerProductId: string): string {
+  const sku = String(retailerProductId || '').trim();
+  if (!sku) return '';
+  const slug = String(name || 'product')
+    .toLowerCase()
+    .normalize('NFKD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/&/g, ' and ')
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '') || 'product';
+  return `${BASE_URL}/products/${slug}-${sku}`;
+}
+
+/** Convert an Ocado money object to pounds (unit prices may come in pence, `GBX`). */
+function ocadoPounds(money: any): number | undefined {
+  const amount = num(money?.amount);
+  if (amount === undefined) return undefined;
+  return money?.currency === 'GBX' ? amount / 100 : amount;
+}
+
+/**
+ * Normalise an Ocado pricing basis to `each` / `kg` / `litre` / `100g` / ….
+ *
+ * Search entities say `fop.price.per.kg`; productsInfo says `PER_1KG` / `EACH`.
+ */
+export function ocadoUnitBasis(raw: unknown): string {
+  const basis = String(raw ?? '')
+    .trim()
+    .toLowerCase()
+    .replace(/^fop\.price\.per\./, '')
+    .replace(/^per_/, '');
+  return basis.replace(/^1(?=kg$|litre$|l$)/, '');
+}
+
+/**
+ * Unit price with its basis and the regular item price it was computed from.
+ *
+ * Search: `price.current` + `price.unit { label, current }`. productsInfo:
+ * `price.amount` + `unitPrice { unitName, price }`. Both pair the unit price
+ * with the pre-deal price, so `item_price` is never the promo price.
+ */
+export function ocadoUnitPrice(e: any): Product['unit_price'] {
+  const search = e?.price?.unit;
+  if (search && (search.current || search.amount !== undefined)) {
+    const price = ocadoPounds(search.current ?? { amount: search.amount });
+    const measure = ocadoUnitBasis(search.label);
+    if (price === undefined || !measure) return undefined;
+    return { measure, price, item_price: num(e?.price?.current?.amount ?? e?.price?.amount) ?? null };
+  }
+  const info = e?.unitPrice;
+  if (info) {
+    const price = ocadoPounds(info.price);
+    const measure = ocadoUnitBasis(info.unitName ?? info.unit);
+    if (price === undefined || !measure) return undefined;
+    return { measure, price, item_price: num(e?.price?.amount) ?? null };
+  }
+  return undefined;
+}
+
 export function normaliseEntity(e: any, provider: string = 'ocado'): Product {
-  const price = num(e?.price?.current?.amount ?? e?.price?.amount);
-  const unit = num(e?.price?.unit?.current?.amount ?? e?.price?.unit?.amount);
+  // productsInfo keeps the deal in promoPrice; price.amount is the pre-deal shelf price.
+  const price = num(e?.promoPrice?.amount ?? e?.price?.current?.amount ?? e?.price?.amount);
   const rating = num(e?.ratingSummary?.overallRating);
+  const sku = e?.retailerProductId != null ? String(e.retailerProductId).trim() : '';
+  const url = sku ? ocadoProductPageUrl(String(e?.name ?? ''), sku) : undefined;
   return {
     product_uid: e.productId,
     name: e.name,
     description: e.brand ? `Brand: ${e.brand}` : undefined,
     retail_price: { price: price !== undefined && price >= 0 ? price : null },
-    unit_price: unit !== undefined
-      ? { measure: e?.size?.value ?? '', price: unit }
-      : undefined,
+    unit_price: ocadoUnitPrice(e),
     in_stock: toStock(e.available),
-    image_url: e?.image ? `${BASE_URL}${e.image}` : undefined,
+    // Search entities use a string path or carry { src }; productsInfo often returns { url }.
+    image_url: (() => {
+      const raw = e?.image;
+      const nested = raw && typeof raw === 'object' ? (raw.url ?? raw.src) : undefined;
+      const path = typeof raw === 'string'
+        ? raw
+        : typeof nested === 'string'
+          ? nested
+          : '';
+      if (!path || path.includes('[object Object]')) return undefined;
+      return path.startsWith('http') ? path : `${BASE_URL}${path}`;
+    })(),
+    url,
     provider,
     rating,
     review_count: e?.ratingSummary?.count ?? undefined,
     size: e?.size?.value ?? undefined,
     shelf_life_days: shelfLifeDays(e?.guaranteedProductLife),
+    category_path: categoryPathOf(e?.categoryPath),
   };
+}
+
+/** Keep an Ocado `categoryPath` only when it is a non-empty list of names. */
+function categoryPathOf(raw: unknown): string[] | undefined {
+  if (!Array.isArray(raw)) return undefined;
+  const names = raw.map((name) => String(name ?? '').trim()).filter(Boolean);
+  return names.length > 0 ? names : undefined;
 }
 
 export class OcadoProvider implements GroceryProvider {
@@ -295,10 +462,20 @@ export class OcadoProvider implements GroceryProvider {
     this.csrfToken = null;
   }
 
+  // Guest cart responds without login. Prefer SSR isLoggedIn so status/orders
+  // do not claim authenticated when cookies are only a visitor session.
   async isAuthenticated(): Promise<boolean> {
     try {
-      await this.rawCart();
-      return true;
+      const res = await this.client.get('/', {
+        headers: { Accept: 'text/html,application/xhtml+xml' },
+      });
+      const html = String(res.data ?? '');
+      const logged = /"isLoggedIn"\s*:\s*(true|false)/.exec(html);
+      if (logged) {
+        return logged[1] === 'true';
+      }
+      // No SSR marker — do not treat a guest cart as signed in.
+      return false;
     } catch {
       return false;
     }
@@ -336,15 +513,31 @@ export class OcadoProvider implements GroceryProvider {
         'Content-Type': 'application/json; charset=utf-8',
         'x-csrf-token': await this.getCsrfToken(),
       },
+      // 202 is a challenge interstitial; 403 is often a stale CSRF token.
+      validateStatus: (status) => status === 200 || status === 202 || status === 403,
     });
+    const interpret = (res: any): any[] => {
+      if (res?.status === 403) {
+        const err: any = new Error('Ocado productsInfo HTTP 403');
+        err.response = { status: 403 };
+        throw err;
+      }
+      if (res?.status === 202) {
+        throw new Error(OCADO_WAF_OR_SESSION_MESSAGE);
+      }
+      const data = res?.data;
+      if (typeof data === 'string' || !data || typeof data !== 'object') {
+        throw new Error(OCADO_WAF_OR_SESSION_MESSAGE);
+      }
+      const products = data.products;
+      return Array.isArray(products) ? products : [];
+    };
     try {
-      const res = await call();
-      return res.data?.products ?? [];
+      return interpret(await call());
     } catch (e: any) {
       if (e.response?.status === 403) {
         this.csrfToken = null; // stale token — rescrape once
-        const res = await call();
-        return res.data?.products ?? [];
+        return interpret(await call());
       }
       throw e;
     }
@@ -353,12 +546,34 @@ export class OcadoProvider implements GroceryProvider {
   /**
    * The one and only trolley write. Quantity is a DELTA (+N adds, -N removes,
    * 0 silently no-ops, unavailable products silently no-op).
+   *
+   * The Ocado endpoint accepts an array of deltas in one POST. Prefer
+   * {@link applyQuantities} when adding many lines.
    */
   private async applyQuantity(productId: string, delta: number, retry = true): Promise<void> {
+    return this.applyQuantities([{ productId, quantity: delta }], retry);
+  }
+
+  /**
+   * Apply many trolley quantity deltas in one Ocado POST.
+   *
+   * Meal-plan-app marker: applyQuantities-batch
+   */
+  private async applyQuantities(
+    deltas: { productId: string; quantity: number }[],
+    retry = true,
+  ): Promise<void> {
+    const body = deltas
+      .map((row) => ({
+        productId: String(row.productId || '').trim(),
+        quantity: row.quantity,
+      }))
+      .filter((row) => row.productId && row.quantity !== 0);
+    if (body.length === 0) return;
     try {
       await this.client.post(
         APPLY_QTY_URL,
-        [{ productId, quantity: delta }],
+        body,
         {
           headers: {
             'Content-Type': 'application/json; charset=utf-8',
@@ -369,7 +584,7 @@ export class OcadoProvider implements GroceryProvider {
     } catch (e: any) {
       if (e.response?.status === 403 && retry) {
         this.csrfToken = null;
-        return this.applyQuantity(productId, delta, false);
+        return this.applyQuantities(deltas, false);
       }
       const status = e.response?.status;
       throw new Error(`Ocado basket write failed${status ? ` (HTTP ${status})` : ''}: ${e.message}`);
@@ -395,15 +610,12 @@ export class OcadoProvider implements GroceryProvider {
   private async scrapeProductsPage(urlPath: string, limit = 100): Promise<Product[]> {
     const res = await this.client.get(urlPath, {
       headers: { Accept: 'text/html,application/xhtml+xml' },
+      // Challenge pages often arrive as HTTP 202 with tiny HTML.
+      validateStatus: (status) => (status >= 200 && status < 300) || status === 202,
     });
     const html = String(res.data);
-    if (!html.includes('"productEntities"')) {
-      // A real listing page always embeds the blob (empty for zero results).
-      // Its total absence means we got the AWS WAF challenge or a login page.
-      throw new Error(
-        'Ocado returned a page with no product data — AWS WAF challenge or expired session. ' +
-        'Run `groc --provider ocado login` or `import-session --file <cookies.json>`.'
-      );
+    if (ocadoHtmlLooksLikeWaf(html, res.status)) {
+      throw new Error(OCADO_WAF_OR_SESSION_MESSAGE);
     }
     const entities = extractProductEntities(html);
 
@@ -418,11 +630,17 @@ export class OcadoProvider implements GroceryProvider {
     const linkRe = /href="(\/products\/[^"]+)"/g;
     let m: RegExpExecArray | null;
     while ((m = linkRe.exec(html)) !== null && out.length < limit) {
-      const sku = m[1].replace(/\/$/, '').split('/').pop()!;
+      const path = m[1].replace(/\/$/, '');
+      const sku = path.split('/').pop()!;
       if (seen.has(sku)) continue;
       seen.add(sku);
       const e = bySku[sku];
-      if (e?.name) out.push(this.mapEntity(e));
+      if (e?.name) {
+        const product = this.mapEntity(e);
+        // Prefer the live href over a reconstructed slug (Ocado is picky).
+        product.url = `${BASE_URL}${path}`;
+        out.push(product);
+      }
     }
 
     // Fallback: page had entities but no matching anchors (layout change)
@@ -440,10 +658,142 @@ export class OcadoProvider implements GroceryProvider {
     return this.scrapeProductsPage(`/search?q=${encodeURIComponent(query)}`, options?.limit ?? 24);
   }
 
+  /**
+   * Confirm Ocado HTML listings are reachable (not a WAF/login wall).
+   *
+   * Basket/cart can still succeed while product HTML is challenged, so this
+   * probes a cheap search page before treating empty productsInfo as not-found.
+   */
+  private async assertHtmlSession(): Promise<void> {
+    await this.scrapeProductsPage('/search?q=milk', 1);
+  }
+
   async getProduct(productId: string): Promise<Product> {
-    const products = await this.productsInfo([productId]);
-    if (!products.length) throw new Error(`Ocado product not found: ${productId}`);
-    return this.mapEntity(products[0]);
+    const id = String(productId || '').trim();
+    // productsInfo expects basket UUIDs. Numeric retailer SKUs return HTTP 400.
+    if (!isOcadoProductsInfoUid(id)) {
+      throw new Error(`Ocado product not found: ${id}`);
+    }
+    const products = await this.productsInfo([id]);
+    if (products.length) return this.mapEntity(products[0]);
+    // [] is ambiguous: missing SKU vs WAF. HTML signals decide.
+    await this.assertHtmlSession();
+    throw new Error(`Ocado product not found: ${id}`);
+  }
+
+  /**
+   * Resolve a public Ocado product page URL to a basket-UUID Product.
+   *
+   * The URL only carries the retailer SKU. The PDP HTML embeds the UUID under
+   * `__QUERY_INITIAL_STATE__`. Prefer that payload (one HTML GET) and only call
+   * productsInfo when pack size is still missing — a second API hit often WAF's.
+   */
+  async getProductByUrl(productUrl: string): Promise<Product> {
+    const path = ocadoProductUrlPath(productUrl);
+    if (!path.startsWith('/products/')) {
+      throw new Error(`Expected an Ocado /products/… URL, got: ${productUrl}`);
+    }
+    const res = await this.client
+      .get(path, {
+        headers: { Accept: 'text/html,application/xhtml+xml' },
+        validateStatus: (status) => (status >= 200 && status < 300) || status === 202,
+      })
+      .catch((e: any) => {
+        // A plain 404 on the page itself: Ocado no longer lists the product. Worded
+        // apart from a productsInfo 404, which says nothing about this product.
+        if (e?.response?.status === 404) {
+          throw new Error(`Ocado product page not found (HTTP 404): ${productUrl}`);
+        }
+        throw e;
+      });
+    const html = String(res.data);
+    if (ocadoHtmlLooksLikeWaf(html, res.status)) {
+      throw new Error(OCADO_WAF_OR_SESSION_MESSAGE);
+    }
+    const pdp = extractPdpProduct(html);
+    if (!pdp?.productId) {
+      throw new Error(`Ocado product page had no product id: ${productUrl}`);
+    }
+    const pageUrl = productUrl.startsWith('http')
+      ? productUrl.split('?')[0]
+      : `${BASE_URL}${path}`;
+    const price = pdp.priceAmount != null ? num(pdp.priceAmount) : undefined;
+    const fromPdp: Product = {
+      product_uid: pdp.productId,
+      name: pdp.name || pdp.productId,
+      size: pdp.packSizeDescription || undefined,
+      retail_price: price != null ? { price } : undefined,
+      url: pageUrl,
+      image_url: pdp.imageUrl,
+      category_path: pdp.categoryPath,
+      provider: this.name,
+      in_stock: true,
+    };
+    if (fromPdp.size) {
+      return fromPdp;
+    }
+    try {
+      const products = await this.productsInfo([pdp.productId]);
+      if (products.length) {
+        const mapped = this.mapEntity(products[0]);
+        mapped.url = pageUrl;
+        // productsInfo carries no image; keep the one read from the page.
+        mapped.image_url = mapped.image_url || fromPdp.image_url;
+        mapped.category_path = mapped.category_path || fromPdp.category_path;
+        return mapped;
+      }
+    } catch (e: any) {
+      if (!/no product data|waf|expired session/i.test(String(e?.message || e))) {
+        throw e;
+      }
+    }
+    return fromPdp;
+  }
+
+  /**
+   * Fetch many products in one productsInfo PUT (same endpoint as the basket).
+   *
+   * Only Ocado UUIDs are sent. Numeric retailer SKUs (from product URLs) make
+   * Ocado return HTTP 400 for the whole batch, so they are omitted and treated
+   * as missing after the HTML session probe.
+   *
+   * Missing uids are omitted after a single HTML session probe confirms the
+   * empty slots are real not-founds, not a WAF empty list.
+   */
+  async getProducts(productIds: string[]): Promise<Product[]> {
+    const requested = [
+      ...new Set(
+        productIds.map((id) => String(id || '').trim()).filter(Boolean),
+      ),
+    ];
+    const ids = requested.filter((id) => isOcadoProductsInfoUid(id));
+    if (ids.length === 0) {
+      if (requested.length > 0) {
+        await this.assertHtmlSession();
+      }
+      return [];
+    }
+    const raw = await this.productsInfo(ids);
+    const hits: Product[] = [];
+    const found = new Set<string>();
+    for (const row of raw) {
+      const mapped = this.mapEntity(row);
+      hits.push(mapped);
+      const uid = String(row?.productId || mapped.product_uid || '').trim();
+      if (uid) found.add(uid);
+    }
+    const missing = requested.filter((id) => !found.has(id));
+    if (missing.length === 0) return hits;
+    // Confirm HTML session before callers treat missing uids as unavailable.
+    // If the probe WAF's after a partial hit list, keep the hits — do not throw
+    // away a good rematch and fail the whole shop sync.
+    try {
+      await this.assertHtmlSession();
+    } catch (e: any) {
+      if (hits.length > 0) return hits;
+      throw e;
+    }
+    return hits;
   }
 
   async getCategories(): Promise<any> {
@@ -539,6 +889,17 @@ export class OcadoProvider implements GroceryProvider {
     await this.applyQuantity(productId, quantity);
   }
 
+  /**
+   * Add many products in one apply-quantity POST (deltas).
+   *
+   * Meal-plan-app marker: addToBasketMany
+   */
+  async addToBasketMany(items: { productId: string; quantity: number }[]): Promise<void> {
+    await this.applyQuantities(
+      items.map((row) => ({ productId: row.productId, quantity: row.quantity })),
+    );
+  }
+
   async updateBasketItem(itemId: string, quantity: number): Promise<void> {
     // Interface semantics are absolute; Ocado's API is delta-based.
     const cart = await this.rawCart();
@@ -614,43 +975,85 @@ export class OcadoProvider implements GroceryProvider {
     return out;
   }
 
-  async getOrders(): Promise<Order[]> {
-    const res = await this.client.post(
-      '/graphql',
-      { operationName: 'GetCompletedOrders', query: COMPLETED_ORDERS_QUERY, variables: { first: 10 } },
-      { headers: { 'x-csrf-token': await this.getCsrfToken() } }
-    );
-    const edges = res.data?.data?.completedOrders?.edges ?? [];
-    // Enrich each order with line items from the v6 order detail endpoint
-    return Promise.all(edges.map(async ({ node }: any) => {
+  // Ocado retired GraphQL completedOrders. List + detail are both REST v6.
+  // Detail GETs are sequential with a short gap. A Promise.all fan-out trips WAF.
+  // Meal-plan incremental sync: summariesOnly / detailIds avoid re-fetching
+  // unchanged orders that already live on disk.
+  async getOrders(options?: {
+    summariesOnly?: boolean;
+    detailIds?: string[] | null;
+  }): Promise<Order[]> {
+    const res = await this.client.get('/api/order/v6/orders');
+    const entities = res.data?.entities?.order ?? {};
+    const ids: string[] = Array.isArray(res.data?.result)
+      ? res.data.result.map((id: any) => String(id))
+      : Object.keys(entities);
+
+    const summariesOnly = options?.summariesOnly === true;
+    const detailIdSet =
+      options?.detailIds == null
+        ? null
+        : new Set(options.detailIds.map((id) => String(id).trim()).filter(Boolean));
+
+    const out: Order[] = [];
+    const detailGapMs = 150;
+    let detailFetches = 0;
+    for (let i = 0; i < ids.length; i++) {
+      const orderId = ids[i]!;
+      const node = entities[orderId] ?? { orderId };
       let items: BasketItem[] = [];
-      try {
-        const detail = await this.client.get(`/api/order/v6/orders/${node.orderId}`);
-        const order = detail.data?.entities?.order?.[node.orderId];
-        items = (order?.groupedProducts?.products ?? []).map((p: any) => ({
-          item_id: p.productId,
-          product_uid: p.productId,
-          name: p.name,
-          quantity: p.quantity ?? 0,
-          unit_price: num(p?.prices?.unit?.amount) ?? 0,
-          total_price: num(p?.prices?.total?.amount) ?? 0,
-        }));
-      } catch { /* detail fetch best-effort */ }
-      return {
-        order_id: node.orderId,
-        status: node.status,
-        total: num(node?.prices?.total?.amount) ?? 0,
-        delivery_slot: node.slot ? {
-          slot_id: '',
-          start_time: node.slot.start ?? '',
-          end_time: node.slot.end ?? '',
-          date: (node.slot.start ?? '').slice(0, 10),
+      let dates = node.dates;
+      let status = node.status ?? '';
+      let total =
+        num(node?.orderTotals?.totalPrice?.amount) ??
+        num(node?.orderTotals?.finalPrice?.amount) ??
+        0;
+      const wantDetail =
+        !summariesOnly && (detailIdSet === null || detailIdSet.has(orderId));
+      if (wantDetail) {
+        if (detailFetches > 0 && detailGapMs > 0) {
+          await new Promise((r) => setTimeout(r, detailGapMs));
+        }
+        detailFetches += 1;
+        try {
+          const detail = await this.client.get(`/api/order/v6/orders/${orderId}`);
+          const order = detail.data?.entities?.order?.[orderId];
+          if (order) {
+            dates = order.dates ?? dates;
+            status = order.status ?? status;
+            total =
+              num(order?.orderTotals?.totalPrice?.amount) ??
+              num(order?.orderTotals?.finalPrice?.amount) ??
+              total;
+            items = (order?.groupedProducts?.products ?? []).map((p: any) => ({
+              item_id: p.productId,
+              product_uid: p.productId,
+              name: p.name,
+              quantity: p.quantity ?? 0,
+              unit_price: num(p?.prices?.pricePerItem?.amount) ?? num(p?.prices?.offered?.amount) ?? 0,
+              total_price: num(p?.prices?.offered?.amount) ?? num(p?.prices?.retail?.amount) ?? 0,
+            }));
+          }
+        } catch { /* detail fetch best-effort */ }
+      }
+      const start = dates?.deliveryStartDate ?? '';
+      const end = dates?.deliveryEndDate ?? '';
+      out.push({
+        order_id: orderId,
+        status,
+        total,
+        delivery_slot: start || end ? {
+          slot_id: node.slotId ?? '',
+          start_time: start,
+          end_time: end,
+          date: String(start || end).slice(0, 10),
           price: 0,
           available: false,
         } : undefined,
         items,
-      };
-    }));
+      });
+    }
+    return out;
   }
 
   /** Recurring-shopping ("Regulars") definitions. Empty array if none set up. */
