@@ -184,4 +184,6 @@ The registry is the source of truth for provider coverage and capabilities.
 - Work on the `patched` branch. `main` mirrors upstream.
 - Commit every finished change and push it to `origin` straight away.
 - This repository is public. Never commit cookies, session files, order history or personal details.
+- Check the diff for anything sensitive before each push. If something sensitive must stay, move to a separate private repository, as GitHub cannot make a public fork private.
+- Keep the repo-local no-reply commit email.
 - `bin/groc` runs the patched CLI for Ocado and solves the bot check. Its header has the build steps.
